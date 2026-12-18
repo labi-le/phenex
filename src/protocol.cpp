@@ -205,6 +205,20 @@ Status parse_top_p_value(yyjson_val* root, std::optional<float>& top_p) {
     return std::nullopt;
 }
 
+Status parse_repetition_penalty_value(yyjson_val* root, std::optional<float>& repetition_penalty) {
+    repetition_penalty.reset();
+    yyjson_val* penalty_value = yyjson_obj_get(root, "repetition_penalty");
+    if (penalty_value == nullptr || yyjson_is_null(penalty_value)) {
+        return std::nullopt;
+    }
+    double value = 0.0;
+    if (!parse_number(penalty_value, value) || value <= 0.0 || value > 10.0) {
+        return "repetition_penalty must be a number greater than 0 and at most 10";
+    }
+    repetition_penalty = static_cast<float>(value);
+    return std::nullopt;
+}
+
 Status parse_seed_value(yyjson_val* root, std::optional<std::int64_t>& seed) {
     seed.reset();
     const yyjson_val* seed_value = yyjson_obj_get(root, "seed");
@@ -319,6 +333,10 @@ Result<SpeechRequest> parse_speech_request(std::string_view body, const Synthesi
         return Result<SpeechRequest>::failure(status.value());
     }
     if (auto status = parse_top_p_value(root, request.top_p); status.has_value()) {
+        return Result<SpeechRequest>::failure(status.value());
+    }
+    if (auto status = parse_repetition_penalty_value(root, request.repetition_penalty);
+        status.has_value()) {
         return Result<SpeechRequest>::failure(status.value());
     }
     if (auto status = parse_seed_value(root, request.seed); status.has_value()) {

@@ -28,6 +28,7 @@ struct SpeechRequest {
     std::string response_format;
     std::optional<float> temperature;
     std::optional<float> top_p;
+    std::optional<float> repetition_penalty;
     std::optional<std::int64_t> seed;
     int max_new_tokens = 2048;
 };

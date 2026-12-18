@@ -37,6 +37,45 @@ void append_samples_pcm16(std::string& output, std::span<const float> samples) {
 
 }  // namespace
 
+std::span<const float> trim_trailing_silence(std::span<const float> samples, int sample_rate) {
+    if (samples.empty() || sample_rate <= 0) {
+        return samples;
+    }
+    const auto rate = static_cast<std::size_t>(sample_rate);
+    const std::size_t window = std::max<std::size_t>(1U, rate / 20U);
+    const std::size_t tail = std::max<std::size_t>(1U, rate / 4U);
+    const float threshold = 0.003F;
+    const std::size_t silence_limit = 10U;
+
+    std::size_t end = samples.size();
+    std::size_t silent_windows = 0U;
+    bool found_speech = false;
+    while (end > 0U) {
+        const std::size_t start = end > window ? end - window : 0U;
+        const std::size_t count = end - start;
+        double sum = 0.0;
+        for (std::size_t index = start; index < end; ++index) {
+            const auto value = static_cast<double>(samples[index]);
+            sum += value * value;
+        }
+        const double rms = std::sqrt(sum / static_cast<double>(count));
+        if (rms >= static_cast<double>(threshold)) {
+            found_speech = true;
+            break;
+        }
+        ++silent_windows;
+        end = start;
+    }
+    if (!found_speech || silent_windows <= silence_limit) {
+        return samples;
+    }
+    std::size_t keep = end + tail;
+    if (keep > samples.size()) {
+        keep = samples.size();
+    }
+    return samples.first(keep);
+}
+
 std::string encode_pcm16(std::span<const float> samples) {
     std::string output;
     output.reserve(samples.size() * 2U);

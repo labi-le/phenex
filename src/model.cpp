@@ -147,6 +147,9 @@ Result<SpeechAudio> Synthesizer::synthesize(const SpeechRequest& request) {
     if (request.top_p.has_value()) {
         params.top_p = request.top_p.value();
     }
+    if (request.repetition_penalty.has_value()) {
+        params.repetition_penalty = request.repetition_penalty.value();
+    }
 
     struct qt_audio audio{};
     auto status = QT_STATUS_OK;
@@ -197,11 +200,12 @@ Result<SpeechAudio> Synthesizer::synthesize(const SpeechRequest& request) {
     SpeechAudio result;
     result.sample_rate = audio.sample_rate > 0 ? audio.sample_rate : 24000;
     result.is_pcm = request.response_format == "pcm";
+    const std::span<const float> trimmed = trim_trailing_silence(samples, result.sample_rate);
     if (result.is_pcm) {
-        result.data = encode_pcm16(samples);
+        result.data = encode_pcm16(trimmed);
         result.content_type = "audio/pcm";
     } else {
-        result.data = encode_wav_pcm16(samples, result.sample_rate);
+        result.data = encode_wav_pcm16(trimmed, result.sample_rate);
         result.content_type = "audio/wav";
     }
     return Result<SpeechAudio>::success(std::move(result));

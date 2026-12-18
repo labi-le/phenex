@@ -129,6 +129,7 @@ void test_protocol_defaults() {
     CHECK(!request.instructions.has_value());
     CHECK(!request.temperature.has_value());
     CHECK(!request.top_p.has_value());
+    CHECK(!request.repetition_penalty.has_value());
     CHECK(!request.seed.has_value());
     CHECK(request.max_new_tokens == 256);
 }
@@ -136,7 +137,7 @@ void test_protocol_defaults() {
 void test_protocol_valid_request() {
     auto synth = make_synthesizer();
     const auto parsed = phenex::parse_speech_request(
-        R"({"input":"Hello","voice":"RYAN","language":"ENGLISH","instructions":"Calm tone","response_format":"pcm","temperature":0,"top_p":0.9,"seed":42,"max_new_tokens":256})",
+        R"({"input":"Hello","voice":"RYAN","language":"ENGLISH","instructions":"Calm tone","response_format":"pcm","temperature":0,"top_p":0.9,"repetition_penalty":1.15,"seed":42,"max_new_tokens":256})",
         *synth);
     CHECK(parsed.value.has_value());
     if (!parsed.value.has_value()) {
@@ -153,6 +154,8 @@ void test_protocol_valid_request() {
     CHECK(request.temperature.value_or(1.0F) == 0.0F);
     CHECK(request.top_p.has_value());
     CHECK(request.top_p.value_or(0.0F) == 0.9F);
+    CHECK(request.repetition_penalty.has_value());
+    CHECK(request.repetition_penalty.value_or(0.0F) == 1.15F);
     CHECK(request.seed.has_value());
     CHECK(request.seed.value_or(0) == 42);
     CHECK(request.max_new_tokens == 256);
@@ -184,6 +187,11 @@ void test_protocol_invalid_values() {
         {R"({"input":"hi","top_p":1.1})", "top_p"},
         {R"({"input":"hi","top_p":-0.1})", "top_p"},
         {R"({"input":"hi","top_p":"0.5"})", "top_p"},
+        {R"({"input":"hi","repetition_penalty":0})", "repetition_penalty"},
+        {R"({"input":"hi","repetition_penalty":-1})", "repetition_penalty"},
+        {R"({"input":"hi","repetition_penalty":11})", "repetition_penalty"},
+        {R"({"input":"hi","repetition_penalty":"1.1"})", "repetition_penalty"},
+        {R"({"input":"hi","repetition_penalty":true})", "repetition_penalty"},
         {R"({"input":"hi","seed":1.5})", "seed"},
         {R"({"input":"hi","seed":true})", "seed"},
         {R"({"input":"hi","seed":"42"})", "seed"},
@@ -398,6 +406,31 @@ void test_audio() {
     CHECK(read_u32(empty_wav, 40U) == 0U);
 }
 
+void test_trim_trailing_silence() {
+    constexpr int sample_rate = 24000;
+    constexpr std::size_t speech_samples = 24000;
+    constexpr std::size_t tail_samples = 6000;
+
+    std::vector<float> short_silence(speech_samples, 0.1F);
+    short_silence.insert(short_silence.end(), 9600, 0.0F);
+    const auto short_trimmed = phenex::trim_trailing_silence(short_silence, sample_rate);
+    CHECK(short_trimmed.size() == short_silence.size());
+
+    std::vector<float> long_silence(speech_samples, 0.1F);
+    long_silence.insert(long_silence.end(), 48000, 0.0F);
+    const auto long_trimmed = phenex::trim_trailing_silence(long_silence, sample_rate);
+    CHECK(long_trimmed.size() == speech_samples + tail_samples);
+    if (long_trimmed.size() == speech_samples + tail_samples) {
+        CHECK(long_trimmed[speech_samples - 1U] == 0.1F);
+        CHECK(long_trimmed[speech_samples] == 0.0F);
+    }
+
+    const std::vector<float> silent(24000, 0.0F);
+    const auto silent_trimmed = phenex::trim_trailing_silence(silent, sample_rate);
+    CHECK(!silent_trimmed.empty());
+    CHECK(silent_trimmed.size() == silent.size());
+}
+
 void test_auth() {
     CHECK(phenex::constant_time_equals("Bearer secret", "Bearer secret"));
     CHECK(!phenex::constant_time_equals("Bearer secret", "Bearer secrat"));
@@ -428,6 +461,7 @@ int main() {
     test_protocol_json_contracts();
     test_config();
     test_audio();
+    test_trim_trailing_silence();
     test_auth();
     if (failure_state().count != 0) {
         std::cerr << failure_state().count << " checks failed\n";
