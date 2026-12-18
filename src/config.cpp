@@ -63,6 +63,10 @@ Result<Config> load_config() {
     auto host = env_value("TTS_HOST");
     config.host = host.has_value() ? std::move(host.value()) : std::string("0.0.0.0");
 
+    config.ref_audio = env_value("PHENEX_REF_AUDIO");
+    config.ref_text = env_value("PHENEX_REF_TEXT");
+    config.voice_aliases = env_value("PHENEX_VOICE_ALIASES");
+
     auto port_text = env_value("TTS_PORT");
     if (port_text.has_value()) {
         int port = 0;

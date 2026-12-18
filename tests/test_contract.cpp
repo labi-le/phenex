@@ -1,18 +1,24 @@
 #include "audio.hpp"
-#include "sampling.h"
 #include "auth.hpp"
 #include "config.hpp"
 #include "model.hpp"
 #include "protocol.hpp"
+#include "sampling.h"
+#include "text.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -115,6 +121,105 @@ private:
     std::optional<std::string> original_;
 };
 
+void test_protocol_default_voice() {
+    std::unique_ptr<qt_context, phenex::Synthesizer::ContextDeleter> context(nullptr);
+    phenex::Synthesizer synth(std::move(context),
+                              std::vector<std::string>{"ono_anna", "other"},
+                              std::vector<std::string>{"auto", "russian"});
+    const auto parsed = phenex::parse_speech_request(R"({"input":"hello"})", synth);
+    CHECK(parsed.value.has_value());
+    if (parsed.value.has_value()) {
+        CHECK(parsed.value->voice == "ono_anna");
+    }
+    const auto explicit_voice =
+        phenex::parse_speech_request(R"({"input":"hello","voice":"OTHER"})", synth);
+    CHECK(explicit_voice.value.has_value());
+    if (explicit_voice.value.has_value()) {
+        CHECK(explicit_voice.value->voice == "other");
+    }
+}
+
+void test_split_text_chunks() {
+    const auto short_chunks = phenex::split_text_chunks("Привет, мир.");
+    CHECK(short_chunks.size() == 1U);
+    if (!short_chunks.empty()) {
+        CHECK(short_chunks[0] == "Привет, мир.");
+    }
+
+    const std::string lighthouse =
+        "предста́вь себе́ ста́рый ма́як на скали́стом берегу́, где ве́тер уже́ сто лет "
+        "перебира́ет траву́ и гнёт со́сны к мо́рю. ка́ждую ночь смотри́тель поднима́ется по "
+        "винтово́й ле́стнице, зажига́ет ла́мпу и са́дится у окна́ с ча́шкой кре́пкого ча́я. "
+        "внизу́ шумя́т во́лны, далеко́ переклика́ются корабли́, а над горизо́нтом плыву́т "
+        "ни́зкие облака́. он давно́ привы́к к одино́честву и научи́лся различа́ть голоса́ "
+        "бу́ри: по одному́ шо́роху понима́ет, что бу́дет што́рм, по друго́му — что у́тро "
+        "вы́дастся ти́хим. иногда́ к бе́регу приплыва́ет ло́дка, в до́ме стано́вится шу́мно, "
+        "па́хнет ры́бой и ды́мом, а на столе́ появля́ется све́жий хлеб. но го́сти уезжа́ют, "
+        "и ма́як сно́ва остаётся оди́н на оди́н с мо́рем.";
+    CHECK(phenex::utf8_codepoint_count(lighthouse) == 701U);
+    const auto chunks = phenex::split_text_chunks(lighthouse);
+    CHECK(chunks.size() > 1U);
+    std::string joined_lighthouse;
+    for (const std::string& chunk : chunks) {
+        CHECK(!chunk.empty());
+        CHECK(phenex::utf8_codepoint_count(chunk) <= 220U);
+        if (!chunk.empty()) {
+            const auto first = phenex::detail::decode_utf8(chunk, 0U);
+            CHECK(!phenex::detail::is_combining_mark(first.value));
+        }
+        if (!joined_lighthouse.empty()) {
+            joined_lighthouse.push_back(' ');
+        }
+        joined_lighthouse += chunk;
+    }
+    CHECK(joined_lighthouse == lighthouse);
+
+    std::string overlong;
+    for (int index = 0; index < 12; ++index) {
+        if (!overlong.empty()) {
+            overlong.push_back(' ');
+        }
+        overlong += "длинное";
+    }
+    const auto overlong_chunks = phenex::split_text_chunks(overlong, 20U);
+    CHECK(overlong_chunks.size() > 1U);
+    std::string joined_overlong;
+    for (const std::string& chunk : overlong_chunks) {
+        CHECK(!chunk.empty());
+        CHECK(phenex::utf8_codepoint_count(chunk) <= 20U);
+        if (!joined_overlong.empty()) {
+            joined_overlong.push_back(' ');
+        }
+        joined_overlong += chunk;
+    }
+    CHECK(joined_overlong == overlong);
+
+    std::string combining;
+    combining.append(19U, 'a');
+    combining += "а\u0301";
+    combining.append(30U, 'a');
+    const auto marked_chunks = phenex::split_text_chunks(combining, 20U);
+    CHECK(marked_chunks.size() > 1U);
+    std::string joined_marked;
+    for (const std::string& chunk : marked_chunks) {
+        CHECK(!chunk.empty());
+        CHECK(phenex::utf8_codepoint_count(chunk) <= 20U);
+        if (!chunk.empty()) {
+            const auto first = phenex::detail::decode_utf8(chunk, 0U);
+            CHECK(!phenex::detail::is_combining_mark(first.value));
+        }
+        joined_marked += chunk;
+    }
+    CHECK(joined_marked == combining);
+
+    const auto packed = phenex::split_text_chunks("One. Two! Three?", 10U);
+    CHECK(packed.size() == 2U);
+    if (packed.size() == 2U) {
+        CHECK(packed[0] == "One. Two!");
+        CHECK(packed[1] == "Three?");
+    }
+}
+
 void test_protocol_defaults() {
     auto synth = make_synthesizer();
     const auto parsed = phenex::parse_speech_request(R"({"input":"hello world"})", *synth);
@@ -174,6 +279,48 @@ void test_protocol_temperature_greedy_contract() {
     CHECK(unset.value.has_value());
     if (unset.value.has_value()) {
         CHECK(!unset.value->temperature.has_value());
+    }
+}
+
+void test_cyrillic_normalization() {
+    auto synth = make_synthesizer();
+
+    struct NormalizationCase {
+        std::string_view input;
+        std::string_view expected;
+    };
+
+    const std::vector<NormalizationCase> cases = {
+        {"ПредстАвь", "Представь"},
+        {"берегУ", "берегу"},
+        {"КАждую", "Каждую"},
+        {"смотрИтель", "смотритель"},
+        {"остаЁтся", "остаётся"},
+        {"СССР", "СССР"},
+        {"МЧС", "МЧС"},
+        {"США", "США"},
+        {"РФ", "РФ"},
+        {"На берегу́ стоя́л ста́рый за́мок, а в двери́ висе́л замо́к.",
+         "На берегу́ стоя́л ста́рый за́мок, а в двери́ висе́л замо́к."},
+        {"За́мок", "За́мок"},
+        {"ПредстА́вь", "Предста́вь"},
+        {"КаждУ́Ю", "Кажду́ю"},
+        {"Hello ПредстАвь 123!", "Hello Представь 123!"},
+        {"HelloПривЕт", "HelloПривет"},
+        {"Hello, world! 42", "Hello, world! 42"},
+        {"", ""},
+        {"   \t\n", "   \t\n"},
+    };
+    for (const auto& item : cases) {
+        const std::string normalized = phenex::normalize_cyrillic_mixed_case(item.input);
+        CHECK(normalized == item.expected);
+    }
+    const auto parsed =
+        phenex::parse_speech_request(R"({"input":"ПредстАвь: КАждую берегУ, остаЁтся СССР"})",
+                                     *synth);
+    CHECK(parsed.value.has_value());
+    if (parsed.value.has_value()) {
+        CHECK(parsed.value->input == "Представь: Каждую берегу, остаётся СССР");
     }
 }
 
@@ -279,12 +426,18 @@ void test_config() {
     ScopedEnv tts_model_dir("TTS_MODEL_DIR");
     ScopedEnv host("TTS_HOST");
     ScopedEnv port("TTS_PORT");
+    ScopedEnv ref_audio("PHENEX_REF_AUDIO");
+    ScopedEnv ref_text("PHENEX_REF_TEXT");
+    ScopedEnv voice_aliases("PHENEX_VOICE_ALIASES");
 
     api_key.unset();
     model_dir.unset();
     tts_model_dir.unset();
     host.unset();
     port.unset();
+    ref_audio.unset();
+    ref_text.unset();
+    voice_aliases.unset();
 
     {
         const auto missing = phenex::load_config();
@@ -301,6 +454,9 @@ void test_config() {
             CHECK(defaults.value->model_dir == "/var/lib/tts/model");
             CHECK(defaults.value->host == "0.0.0.0");
             CHECK(defaults.value->port == 8099);
+            CHECK(!defaults.value->ref_audio.has_value());
+            CHECK(!defaults.value->ref_text.has_value());
+            CHECK(!defaults.value->voice_aliases.has_value());
         }
     }
 
@@ -332,6 +488,32 @@ void test_config() {
         if (overridden.value.has_value()) {
             CHECK(overridden.value->host == "127.0.0.1");
             CHECK(overridden.value->port == 9001);
+        }
+    }
+
+    ref_audio.set("/opt/phenex/ref.wav");
+    ref_text.set("Спокойный вечер опустился на тихий город.");
+    voice_aliases.set("ono_anna,vivian");
+    {
+        const auto with_refs = phenex::load_config();
+        CHECK(with_refs.value.has_value());
+        if (with_refs.value.has_value()) {
+            CHECK(with_refs.value->ref_audio.value_or("") == "/opt/phenex/ref.wav");
+            CHECK(with_refs.value->ref_text.value_or("")
+                  == "Спокойный вечер опустился на тихий город.");
+            CHECK(with_refs.value->voice_aliases.value_or("") == "ono_anna,vivian");
+        }
+    }
+    ref_audio.unset();
+    ref_text.unset();
+    voice_aliases.unset();
+    {
+        const auto without_refs = phenex::load_config();
+        CHECK(without_refs.value.has_value());
+        if (without_refs.value.has_value()) {
+            CHECK(!without_refs.value->ref_audio.has_value());
+            CHECK(!without_refs.value->ref_text.has_value());
+            CHECK(!without_refs.value->voice_aliases.has_value());
         }
     }
 
@@ -407,6 +589,148 @@ void test_audio() {
     CHECK(read_u32(empty_wav, 40U) == 0U);
 }
 
+void append_u16_le(std::vector<std::uint8_t>& output, std::uint16_t value) {
+    output.push_back(static_cast<std::uint8_t>(value & 0xFFU));
+    output.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+}
+
+void append_u32_le(std::vector<std::uint8_t>& output, std::uint32_t value) {
+    output.push_back(static_cast<std::uint8_t>(value & 0xFFU));
+    output.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+    output.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
+    output.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
+}
+
+void append_text(std::vector<std::uint8_t>& output, std::string_view text) {
+    for (const char ch : text) {
+        output.push_back(static_cast<std::uint8_t>(ch));
+    }
+}
+
+void append_f32_le(std::vector<std::uint8_t>& output, float value) {
+    std::uint32_t bits = 0U;
+    std::memcpy(&bits, &value, sizeof(bits));
+    append_u32_le(output, bits);
+}
+
+std::vector<std::uint8_t> make_wav(std::uint16_t format,
+                                   std::uint16_t channels,
+                                   std::uint32_t sample_rate,
+                                   std::uint16_t bits_per_sample,
+                                   const std::vector<std::uint8_t>& data) {
+    const std::uint32_t bytes_per_sample = static_cast<std::uint32_t>(bits_per_sample / 8U);
+    const std::uint32_t block_align = static_cast<std::uint32_t>(channels) * bytes_per_sample;
+    const std::uint32_t byte_rate = sample_rate * block_align;
+    const std::uint32_t data_size = static_cast<std::uint32_t>(data.size());
+    std::vector<std::uint8_t> output;
+    append_text(output, "RIFF");
+    append_u32_le(output, 36U + data_size);
+    append_text(output, "WAVE");
+    append_text(output, "fmt ");
+    append_u32_le(output, 16U);
+    append_u16_le(output, format);
+    append_u16_le(output, channels);
+    append_u32_le(output, sample_rate);
+    append_u32_le(output, byte_rate);
+    append_u16_le(output, static_cast<std::uint16_t>(block_align));
+    append_u16_le(output, bits_per_sample);
+    append_text(output, "data");
+    append_u32_le(output, data_size);
+    output.insert(output.end(), data.begin(), data.end());
+    return output;
+}
+
+std::span<const std::uint8_t> byte_view(const std::vector<std::uint8_t>& data) {
+    return std::span<const std::uint8_t>(data.data(), data.size());
+}
+
+void test_wav_decoder() {
+    const std::vector<float> source = {0.5F, -0.25F, 1.0F};
+    const std::string wav = phenex::encode_wav_pcm16(source, 24000);
+    const auto pcm16_view =
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(wav.data()),
+                                      wav.size());
+    const auto pcm16_decoded = phenex::decode_wav_mono(pcm16_view, 24000);
+    CHECK(pcm16_decoded.value.has_value());
+    if (pcm16_decoded.value.has_value()) {
+        const auto& decoded_samples = pcm16_decoded.value.value();
+        CHECK(decoded_samples.size() == source.size());
+        if (decoded_samples.size() == source.size()) {
+            for (std::size_t index = 0U; index < source.size(); ++index) {
+                CHECK(std::abs(decoded_samples[index] - source[index]) < 1e-3F);
+            }
+        }
+    }
+
+    std::vector<std::uint8_t> pcm32_data;
+    append_u32_le(pcm32_data, 0x40000000U);
+    append_u32_le(pcm32_data, 0xC0000000U);
+    append_u32_le(pcm32_data, 0x7FFFFFFFU);
+    append_u32_le(pcm32_data, 0x7FFFFFFFU);
+    const auto pcm32_wav = make_wav(1U, 2U, 24000U, 32U, pcm32_data);
+    const auto pcm32_decoded = phenex::decode_wav_mono(byte_view(pcm32_wav), 24000);
+    CHECK(pcm32_decoded.value.has_value());
+    if (pcm32_decoded.value.has_value()) {
+        const auto& decoded_samples = pcm32_decoded.value.value();
+        CHECK(decoded_samples.size() == 2U);
+        if (decoded_samples.size() == 2U) {
+            CHECK(std::abs(decoded_samples[0]) < 1e-4F);
+            CHECK(std::abs(decoded_samples[1] - 1.0F) < 1e-4F);
+        }
+    }
+
+    std::vector<std::uint8_t> float_data;
+    append_f32_le(float_data, 0.0F);
+    append_f32_le(float_data, 0.5F);
+    append_f32_le(float_data, 1.0F);
+    append_f32_le(float_data, -0.5F);
+    const auto float_wav = make_wav(3U, 1U, 48000U, 32U, float_data);
+    const auto float_decoded = phenex::decode_wav_mono(byte_view(float_wav), 48000);
+    CHECK(float_decoded.value.has_value());
+    if (float_decoded.value.has_value()) {
+        const auto& decoded_samples = float_decoded.value.value();
+        CHECK(decoded_samples.size() == 4U);
+        if (decoded_samples.size() == 4U) {
+            CHECK(decoded_samples[0] == 0.0F);
+            CHECK(decoded_samples[1] == 0.5F);
+            CHECK(decoded_samples[2] == 1.0F);
+            CHECK(decoded_samples[3] == -0.5F);
+        }
+    }
+    const auto resampled = phenex::decode_wav_mono(byte_view(float_wav), 24000);
+    CHECK(resampled.value.has_value());
+    if (resampled.value.has_value()) {
+        const auto& decoded_samples = resampled.value.value();
+        CHECK(decoded_samples.size() == 2U);
+        if (decoded_samples.size() == 2U) {
+            CHECK(std::abs(decoded_samples[0]) < 1e-5F);
+            CHECK(std::abs(decoded_samples[1] - 1.0F) < 1e-5F);
+        }
+    }
+
+    const std::vector<std::uint8_t> garbage = {'n', 'o', 't'};
+    CHECK(!phenex::decode_wav_mono(byte_view(garbage), 24000).value.has_value());
+    std::vector<std::uint8_t> truncated = make_wav(1U, 1U, 24000U, 16U, {0U, 0U});
+    truncated.pop_back();
+    CHECK(!phenex::decode_wav_mono(byte_view(truncated), 24000).value.has_value());
+
+    const std::filesystem::path temp_path =
+        std::filesystem::temp_directory_path()
+        / ("phenex-test-" + std::to_string(static_cast<long long>(::getpid())) + ".wav");
+    {
+        std::ofstream file(temp_path, std::ios::binary);
+        file.write(wav.data(), static_cast<std::streamsize>(wav.size()));
+    }
+    const auto file_decoded = phenex::read_wav_mono_file(temp_path.string(), 24000);
+    CHECK(file_decoded.value.has_value());
+    if (file_decoded.value.has_value()) {
+        CHECK(file_decoded.value.value().size() == source.size());
+    }
+    std::error_code remove_error;
+    std::filesystem::remove(temp_path, remove_error);
+    CHECK(!phenex::read_wav_mono_file(temp_path.string(), 24000).value.has_value());
+}
+
 void test_trim_trailing_silence() {
     constexpr int sample_rate = 24000;
     constexpr std::size_t speech_samples = 24000;
@@ -435,8 +759,8 @@ void test_trim_trailing_silence() {
 void test_greedy_repetition_penalty() {
     std::array<float, 3> logits = {2.0F, 1.5F, 0.5F};
     const std::array<int32_t, 1> history = {0};
-    const int token = sample_top_k_p(
-        logits.data(), 3, 0.0F, 50, 1.0F, 2.0F, history.data(), 1, 42, 0, nullptr);
+    const int token =
+        sample_top_k_p(logits.data(), 3, 0.0F, 50, 1.0F, 2.0F, history.data(), 1, 42, 0, nullptr);
     CHECK(token == 1);
 }
 
@@ -463,13 +787,17 @@ void test_auth() {
 
 int main() {
     test_protocol_defaults();
+    test_protocol_default_voice();
     test_protocol_valid_request();
+    test_split_text_chunks();
     test_protocol_temperature_greedy_contract();
+    test_cyrillic_normalization();
     test_protocol_invalid_values();
     test_protocol_max_new_tokens();
     test_protocol_json_contracts();
     test_config();
     test_audio();
+    test_wav_decoder();
     test_trim_trailing_silence();
     test_greedy_repetition_penalty();
     test_auth();

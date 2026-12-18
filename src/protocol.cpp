@@ -98,16 +98,16 @@ Status parse_input_value(yyjson_val* root, std::string& input) {
     if (!yyjson_is_str(input_value)) {
         return "input must be a non-empty string";
     }
-    std::string value = json_string_value(input_value);
+    const std::string value = json_string_value(input_value);
     if (value.empty() || is_blank(value)) {
         return "input must be a non-empty string";
     }
-    input = std::move(value);
+    input = normalize_cyrillic_mixed_case(value);
     return std::nullopt;
 }
 
 Status parse_voice_value(yyjson_val* root, const Synthesizer& model, std::string& voice) {
-    voice = "vivian";
+    voice = model.voices().empty() ? std::string("vivian") : model.voices().front();
     yyjson_val* voice_value = yyjson_obj_get(root, "voice");
     if (voice_value != nullptr && !yyjson_is_null(voice_value)) {
         if (!yyjson_is_str(voice_value)) {

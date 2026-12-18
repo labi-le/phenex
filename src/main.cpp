@@ -24,7 +24,10 @@ int main() {
             phenex::log_line(std::format("phenex: {}", paths_result.error));
             return 1;
         }
-        const phenex::ModelPaths& paths = paths_result.value.value();
+        phenex::ModelPaths paths = paths_result.value.value();
+        paths.ref_audio = config.ref_audio;
+        paths.ref_text = config.ref_text;
+        paths.voice_aliases = config.voice_aliases;
 
         std::unique_ptr<phenex::Synthesizer> synthesizer;
         auto create_status = phenex::Synthesizer::create(paths, synthesizer);
