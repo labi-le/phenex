@@ -1,0 +1,438 @@
+#include "audio.hpp"
+#include "auth.hpp"
+#include "config.hpp"
+#include "model.hpp"
+#include "protocol.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+
+struct FailureState {
+    int count = 0;
+};
+
+FailureState& failure_state() {
+    static FailureState state;
+    return state;
+}
+
+std::vector<std::string>& env_entries() {
+    static std::vector<std::string> entries = []() {
+        std::vector<std::string> initial;
+        for (char* const* item = environ; *item != nullptr; ++item) {
+            initial.emplace_back(*item);
+        }
+        return initial;
+    }();
+    return entries;
+}
+
+void sync_environ() {
+    static std::vector<char*> pointers;
+    pointers.clear();
+    auto& entries = env_entries();
+    pointers.reserve(entries.size() + 1);
+    for (std::string& entry : entries) {
+        pointers.push_back(entry.data());
+    }
+    pointers.push_back(nullptr);
+    environ = pointers.data();
+}
+
+void env_store(const std::string& name, std::optional<std::string_view> value) {
+    auto& entries = env_entries();
+    const std::string prefix = name + "=";
+    std::erase_if(entries, [&](const std::string& entry) { return entry.starts_with(prefix); });
+    if (value.has_value()) {
+        entries.push_back(prefix + std::string(value.value()));
+    }
+    sync_environ();
+}
+
+void check(bool condition, std::string_view expression, int line) {
+    if (!condition) {
+        std::cerr << "FAIL line " << line << ": " << expression << '\n';
+        ++failure_state().count;
+    }
+}
+
+#define CHECK(condition) check(static_cast<bool>(condition), #condition, __LINE__)
+
+std::unique_ptr<phenex::Synthesizer> make_synthesizer() {
+    std::unique_ptr<qt_context, phenex::Synthesizer::ContextDeleter> context(nullptr);
+    return std::make_unique<phenex::Synthesizer>(std::move(context),
+                                                 std::vector<std::string>{"vivian", "ryan"},
+                                                 std::vector<std::string>{"auto", "english"});
+}
+
+class ScopedEnv {
+public:
+    explicit ScopedEnv(const char* name)
+        : name_(name) {
+        const char* current = ::secure_getenv(name_.c_str());
+        if (current != nullptr) {
+            original_ = std::string(current);
+        }
+    }
+
+    ~ScopedEnv() {
+        if (original_.has_value()) {
+            env_store(name_, original_.value());
+        } else {
+            env_store(name_, std::nullopt);
+        }
+    }
+
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ScopedEnv(ScopedEnv&&) = delete;
+    ScopedEnv& operator=(ScopedEnv&&) = delete;
+
+    void set(std::string_view value) {
+        env_store(name_, value);
+    }
+
+    void unset() {
+        env_store(name_, std::nullopt);
+    }
+
+private:
+    std::string name_;
+    std::optional<std::string> original_;
+};
+
+void test_protocol_defaults() {
+    auto synth = make_synthesizer();
+    const auto parsed = phenex::parse_speech_request(R"({"input":"hello world"})", *synth);
+    CHECK(parsed.value.has_value());
+    if (!parsed.value.has_value()) {
+        return;
+    }
+    const auto& request = *parsed.value;
+    CHECK(request.input == "hello world");
+    CHECK(request.voice == "vivian");
+    CHECK(request.language == "auto");
+    CHECK(request.response_format == "wav");
+    CHECK(!request.instructions.has_value());
+    CHECK(!request.temperature.has_value());
+    CHECK(!request.top_p.has_value());
+    CHECK(!request.seed.has_value());
+    CHECK(request.max_new_tokens == 256);
+}
+
+void test_protocol_valid_request() {
+    auto synth = make_synthesizer();
+    const auto parsed = phenex::parse_speech_request(
+        R"({"input":"Hello","voice":"RYAN","language":"ENGLISH","instructions":"Calm tone","response_format":"pcm","temperature":0,"top_p":0.9,"seed":42,"max_new_tokens":256})",
+        *synth);
+    CHECK(parsed.value.has_value());
+    if (!parsed.value.has_value()) {
+        return;
+    }
+    const auto& request = *parsed.value;
+    CHECK(request.input == "Hello");
+    CHECK(request.voice == "ryan");
+    CHECK(request.language == "english");
+    CHECK(request.instructions.has_value());
+    CHECK(request.instructions.value_or("") == "Calm tone");
+    CHECK(request.response_format == "pcm");
+    CHECK(request.temperature.has_value());
+    CHECK(request.temperature.value_or(1.0F) == 0.0F);
+    CHECK(request.top_p.has_value());
+    CHECK(request.top_p.value_or(0.0F) == 0.9F);
+    CHECK(request.seed.has_value());
+    CHECK(request.seed.value_or(0) == 42);
+    CHECK(request.max_new_tokens == 256);
+}
+
+void test_protocol_temperature_greedy_contract() {
+    auto synth = make_synthesizer();
+    const auto zero = phenex::parse_speech_request(R"({"input":"hi","temperature":0})", *synth);
+    CHECK(zero.value.has_value());
+    if (zero.value.has_value()) {
+        CHECK(zero.value->temperature.has_value());
+        CHECK(zero.value->temperature.value_or(1.0F) == 0.0F);
+    }
+    const auto unset = phenex::parse_speech_request(R"({"input":"hi","temperature":null})", *synth);
+    CHECK(unset.value.has_value());
+    if (unset.value.has_value()) {
+        CHECK(!unset.value->temperature.has_value());
+    }
+}
+
+void test_protocol_invalid_values() {
+    auto synth = make_synthesizer();
+    const std::vector<std::pair<std::string_view, std::string_view>> invalid_cases = {
+        {R"({"input":"hi","temperature":-0.1})", "temperature"},
+        {R"({"input":"hi","temperature":2.1})", "temperature"},
+        {R"({"input":"hi","temperature":"0.5"})", "temperature"},
+        {R"({"input":"hi","temperature":true})", "temperature"},
+        {R"({"input":"hi","top_p":0})", "top_p"},
+        {R"({"input":"hi","top_p":1.1})", "top_p"},
+        {R"({"input":"hi","top_p":-0.1})", "top_p"},
+        {R"({"input":"hi","top_p":"0.5"})", "top_p"},
+        {R"({"input":"hi","seed":1.5})", "seed"},
+        {R"({"input":"hi","seed":true})", "seed"},
+        {R"({"input":"hi","seed":"42"})", "seed"},
+        {R"({"input":"hi","response_format":"mp3"})", "response_format"},
+        {R"({"input":"hi","response_format":1})", "response_format"},
+        {R"({"input":"hi","max_new_tokens":1.5})", "max_new_tokens"},
+        {R"({"input":"hi","max_new_tokens":true})", "max_new_tokens"},
+        {R"({"input":"hi","max_new_tokens":"16"})", "max_new_tokens"},
+        {"{}", "input"},
+        {R"({"input":""})", "input"},
+        {R"({"input":"   \t\n"})", "input"},
+        {R"({"input":42})", "input"},
+        {R"({"input":"hi","voice":"nobody"})", "unsupported voice"},
+        {R"({"input":"hi","language":"klingon"})", "unsupported language"},
+    };
+    for (const auto& [body, expected_error] : invalid_cases) {
+        const auto parsed = phenex::parse_speech_request(body, *synth);
+        CHECK(!parsed.value.has_value());
+        CHECK(parsed.error.find(expected_error) != std::string::npos);
+    }
+    const auto malformed = phenex::parse_speech_request("{", *synth);
+    CHECK(!malformed.value.has_value());
+    CHECK(malformed.error == "request body must be valid JSON");
+}
+
+void test_protocol_max_new_tokens() {
+    auto synth = make_synthesizer();
+    const std::string input50(50, 'a');
+    const std::string instructions20(20, 'b');
+    std::string cyrillic;
+    for (int index = 0; index < 100; ++index) {
+        cyrillic += "\xD1\x8F";
+    }
+    const std::string long_input(2000, 'a');
+
+    struct MaxTokensCase {
+        std::string body;
+        int expected = 0;
+    };
+
+    const std::vector<MaxTokensCase> cases = {
+        {R"({"input":"hello world"})", 256},
+        {R"({"input":")" + input50 + R"(","instructions":")" + instructions20 + R"("})", 288},
+        {R"({"input":")" + cyrillic + R"("})", 428},
+        {R"({"input":")" + long_input + R"("})", 4096},
+        {R"({"input":"hi","max_new_tokens":0})", 16},
+        {R"({"input":"hi","max_new_tokens":1})", 16},
+        {R"({"input":"hi","max_new_tokens":-5})", 16},
+        {R"({"input":"hi","max_new_tokens":16})", 16},
+        {R"({"input":"hi","max_new_tokens":32})", 32},
+        {R"({"input":"hi","max_new_tokens":4096})", 4096},
+        {R"({"input":"hi","max_new_tokens":5000})", 4096},
+    };
+    for (const auto& item : cases) {
+        const auto parsed = phenex::parse_speech_request(item.body, *synth);
+        CHECK(parsed.value.has_value());
+        if (parsed.value.has_value()) {
+            CHECK(parsed.value->max_new_tokens == item.expected);
+        }
+    }
+}
+
+void test_protocol_json_contracts() {
+    CHECK(phenex::health_json() == R"({"status":"ok"})");
+    CHECK(
+        phenex::models_json()
+        == R"({"object":"list","data":[{"id":"tts","object":"model","created":0,"owned_by":"tts"}]})");
+    CHECK(
+        phenex::json_error("bad request")
+        == R"({"error":{"message":"bad request","type":"invalid_request_error","param":null,"code":null}})");
+    CHECK(
+        phenex::json_error("Invalid API key", "invalid_request_error", "invalid_api_key")
+        == R"({"error":{"message":"Invalid API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}})");
+    CHECK(phenex::json_error("oops", "server_error")
+          == R"({"error":{"message":"oops","type":"server_error","param":null,"code":null}})");
+    CHECK(
+        phenex::json_error("bad \"quote\"\nline")
+        == R"({"error":{"message":"bad \"quote\"\nline","type":"invalid_request_error","param":null,"code":null}})");
+}
+
+void test_config() {
+    ScopedEnv api_key("TTS_API_KEY");
+    ScopedEnv model_dir("PHENEX_MODEL_DIR");
+    ScopedEnv tts_model_dir("TTS_MODEL_DIR");
+    ScopedEnv host("TTS_HOST");
+    ScopedEnv port("TTS_PORT");
+
+    api_key.unset();
+    model_dir.unset();
+    tts_model_dir.unset();
+    host.unset();
+    port.unset();
+
+    {
+        const auto missing = phenex::load_config();
+        CHECK(!missing.value.has_value());
+        CHECK(missing.error.find("TTS_API_KEY") != std::string::npos);
+    }
+
+    api_key.set("test-key");
+    {
+        const auto defaults = phenex::load_config();
+        CHECK(defaults.value.has_value());
+        if (defaults.value.has_value()) {
+            CHECK(defaults.value->api_key == "test-key");
+            CHECK(defaults.value->model_dir == "/var/lib/tts/model");
+            CHECK(defaults.value->host == "0.0.0.0");
+            CHECK(defaults.value->port == 8099);
+        }
+    }
+
+    model_dir.set("/opt/phenex");
+    tts_model_dir.set("/var/lib/legacy");
+    {
+        const auto preferred = phenex::load_config();
+        CHECK(preferred.value.has_value());
+        if (preferred.value.has_value()) {
+            CHECK(preferred.value->model_dir == "/opt/phenex");
+        }
+    }
+
+    model_dir.unset();
+    {
+        const auto fallback = phenex::load_config();
+        CHECK(fallback.value.has_value());
+        if (fallback.value.has_value()) {
+            CHECK(fallback.value->model_dir == "/var/lib/legacy");
+        }
+    }
+
+    tts_model_dir.unset();
+    host.set("127.0.0.1");
+    port.set("9001");
+    {
+        const auto overridden = phenex::load_config();
+        CHECK(overridden.value.has_value());
+        if (overridden.value.has_value()) {
+            CHECK(overridden.value->host == "127.0.0.1");
+            CHECK(overridden.value->port == 9001);
+        }
+    }
+
+    const std::array<std::string_view, 4> invalid_ports = {"0", "65536", "abc", "80x"};
+    for (const std::string_view invalid_port : invalid_ports) {
+        port.set(invalid_port);
+        const auto parsed = phenex::load_config();
+        CHECK(!parsed.value.has_value());
+        CHECK(parsed.error.find("TTS_PORT") != std::string::npos);
+    }
+}
+
+std::uint16_t read_u16(std::string_view data, std::size_t offset) {
+    return static_cast<std::uint16_t>(
+        static_cast<std::uint16_t>(static_cast<unsigned char>(data[offset]))
+        | static_cast<std::uint16_t>(static_cast<unsigned char>(data[offset + 1]) << 8U));
+}
+
+std::uint32_t read_u32(std::string_view data, std::size_t offset) {
+    return static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset]))
+           | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset + 1])) << 8U)
+           | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset + 2])) << 16U)
+           | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset + 3])) << 24U);
+}
+
+void test_audio() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::vector<float> samples = {0.0F, 1.0F, -1.0F, 2.0F, -2.0F, 0.5F, nan, inf, -inf};
+    const std::vector<std::uint16_t> expected = {
+        0U,
+        32767U,
+        32769U,
+        32767U,
+        32769U,
+        16383U,
+        0U,
+        0U,
+        0U,
+    };
+
+    const std::string pcm = phenex::encode_pcm16(samples);
+    CHECK(pcm.size() == samples.size() * 2U);
+    if (pcm.size() == samples.size() * 2U) {
+        for (std::size_t index = 0; index < samples.size(); ++index) {
+            CHECK(read_u16(pcm, index * 2U) == expected[index]);
+        }
+    }
+
+    const std::string wav = phenex::encode_wav_pcm16(samples, 24000);
+    const auto data_size = static_cast<std::uint32_t>(samples.size() * 2U);
+    CHECK(wav.size() == 44U + data_size);
+    if (wav.size() == 44U + data_size) {
+        CHECK(wav.substr(0U, 4U) == "RIFF");
+        CHECK(read_u32(wav, 4U) == 36U + data_size);
+        CHECK(wav.substr(8U, 4U) == "WAVE");
+        CHECK(wav.substr(12U, 4U) == "fmt ");
+        CHECK(read_u32(wav, 16U) == 16U);
+        CHECK(read_u16(wav, 20U) == 1U);
+        CHECK(read_u16(wav, 22U) == 1U);
+        CHECK(read_u32(wav, 24U) == 24000U);
+        CHECK(read_u32(wav, 28U) == 48000U);
+        CHECK(read_u16(wav, 32U) == 2U);
+        CHECK(read_u16(wav, 34U) == 16U);
+        CHECK(wav.substr(36U, 4U) == "data");
+        CHECK(read_u32(wav, 40U) == data_size);
+        CHECK(wav.substr(44U) == pcm);
+    }
+
+    const std::string empty_wav = phenex::encode_wav_pcm16({}, 24000);
+    CHECK(empty_wav.size() == 44U);
+    CHECK(read_u32(empty_wav, 4U) == 36U);
+    CHECK(read_u32(empty_wav, 40U) == 0U);
+}
+
+void test_auth() {
+    CHECK(phenex::constant_time_equals("Bearer secret", "Bearer secret"));
+    CHECK(!phenex::constant_time_equals("Bearer secret", "Bearer secrat"));
+    CHECK(!phenex::constant_time_equals("Bearer secret", "Bearer secre"));
+    CHECK(!phenex::constant_time_equals("Bearer secret", "Bearer secret!"));
+    CHECK(phenex::constant_time_equals("", ""));
+    CHECK(!phenex::constant_time_equals("", "x"));
+
+    CHECK(phenex::authorization_matches("Bearer secret", "secret"));
+    CHECK(!phenex::authorization_matches("Bearer other", "secret"));
+    CHECK(!phenex::authorization_matches("secret", "secret"));
+    CHECK(!phenex::authorization_matches("Basic secret", "secret"));
+    CHECK(!phenex::authorization_matches("bearer secret", "secret"));
+    CHECK(!phenex::authorization_matches("Bearer secret ", "secret"));
+    CHECK(!phenex::authorization_matches("Bearer secret", "secret2"));
+    CHECK(!phenex::authorization_matches("", "secret"));
+    CHECK(phenex::authorization_matches("Bearer key", "key"));
+}
+
+}  // namespace
+
+int main() {
+    test_protocol_defaults();
+    test_protocol_valid_request();
+    test_protocol_temperature_greedy_contract();
+    test_protocol_invalid_values();
+    test_protocol_max_new_tokens();
+    test_protocol_json_contracts();
+    test_config();
+    test_audio();
+    test_auth();
+    if (failure_state().count != 0) {
+        std::cerr << failure_state().count << " checks failed\n";
+        return 1;
+    }
+    std::cout << "contract tests passed\n";
+    return 0;
+}
