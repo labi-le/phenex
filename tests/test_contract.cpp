@@ -1,4 +1,5 @@
 #include "audio.hpp"
+#include "sampling.h"
 #include "auth.hpp"
 #include "config.hpp"
 #include "model.hpp"
@@ -431,6 +432,14 @@ void test_trim_trailing_silence() {
     CHECK(silent_trimmed.size() == silent.size());
 }
 
+void test_greedy_repetition_penalty() {
+    std::array<float, 3> logits = {2.0F, 1.5F, 0.5F};
+    const std::array<int32_t, 1> history = {0};
+    const int token = sample_top_k_p(
+        logits.data(), 3, 0.0F, 50, 1.0F, 2.0F, history.data(), 1, 42, 0, nullptr);
+    CHECK(token == 1);
+}
+
 void test_auth() {
     CHECK(phenex::constant_time_equals("Bearer secret", "Bearer secret"));
     CHECK(!phenex::constant_time_equals("Bearer secret", "Bearer secrat"));
@@ -462,6 +471,7 @@ int main() {
     test_config();
     test_audio();
     test_trim_trailing_silence();
+    test_greedy_repetition_penalty();
     test_auth();
     if (failure_state().count != 0) {
         std::cerr << failure_state().count << " checks failed\n";

@@ -88,5 +88,6 @@ enable_testing()
 
 add_executable(phenex_tests tests/test_contract.cpp)
 target_compile_options(phenex_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(phenex_tests SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/qwentts.cpp/src")
 target_link_libraries(phenex_tests PRIVATE phenex_core)
 add_test(NAME phenex_tests COMMAND phenex_tests)
