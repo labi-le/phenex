@@ -64,4 +64,5 @@ Startup loads the GGUF weights, runs one short warmup synthesis, then listens.
 - `CMakeLists.txt`, `CMakePresets.json`: build definitions (`release-hip`,
   `debug-asan`)
 - `.clang-format`, `.clang-tidy`: formatting and static analysis configuration
-- `docs/`: shared development workflow and language guidelines
+- `docs/`: shared development workflow, language guidelines, and reusable LLM TTS
+  prompt (`docs/tts-prompt.md`)
